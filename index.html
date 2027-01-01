@@ -1073,7 +1073,7 @@ function readStore(){
   try{const r=localStorage.getItem(KEY);if(r)return JSON.parse(r)}catch(e){storageOK=false;}
   return memStore;
 }
-function save(){stampSettings();syncDirty=true;persist();schedulePush()}
+function save(){stampSettings();syncDirty=true;persist();schedulePush();schedShare()}
 function persist(){
   memStore=S;
   try{localStorage.setItem(KEY,JSON.stringify(S));if(!storageOK){storageOK=true;renderBanner()}}
@@ -2570,6 +2570,7 @@ async function syncNow(manual){
   }
   syncBusy=false;S.sync.err=err;
   initHashes();persist();syncDirty=false;
+  schedShare();
   if(err&&(manual||Date.now()-lastSyncToast>300000)){lastSyncToast=Date.now();toast('Sync problem: '+err)}
   else if(manual&&!err)toast('Synced');
   if(changed||V.view==='me'){if(!$('.overlay')&&!$('#setupform')&&S.cur)render()}
@@ -2592,7 +2593,7 @@ function initSync(){
       }
     }catch(e){}
   }
-  if(syncOn())syncNow(false);
+  if(syncOn())syncNow(false);else schedShare();
 }
 function syncCard(){
   const y=S.sync;
@@ -2654,6 +2655,89 @@ function syncLinkSheet(){
     try{await navigator.clipboard.writeText(link);$('#slm',sh.el).textContent='Copied.'}
     catch(e){$('#sl',sh.el).select();try{document.execCommand('copy');$('#slm',sh.el).textContent='Copied.'}catch(_){$('#slm',sh.el).textContent='Select the text and copy it.'}}
   };
+}
+
+/* ===== read-only copy of the diary for Claude =====
+   Written under its own random code, never the family code, so the link cannot open or change the real data. */
+const claudeOn=()=>!!(S&&S.claude&&S.claude.on&&S.claude.code);
+const shareBase=()=>(S.sync.url||DEFAULT_SYNC_URL).replace(/\/+$/,'')+'/fitfuel/'+S.claude.code;
+let shareTimer=null,shareBusy=false;
+function shareDay(p,date){
+  const d=(p.diary||{})[date]||{},es=d.entries||[],line=e=>{const t=entryTot(e);return `${e.name}, ${entryDesc(e)}: ${t.k} kcal, protein ${t.p} g, carbs ${t.c} g, fat ${t.f} g`};
+  const t=sumT(es.map(entryTot)),o={eaten:{kcal:t.k,protein_g:t.p,carbs_g:t.c,fat_g:t.f},exercise_kcal:(d.ex||[]).reduce((a,e)=>a+(e.k||0),0),water_ml:d.water||0};
+  for(const s of SLOTS){const l=es.filter(e=>e.slot===s).map(line);if(l.length)o[s]=l}
+  const x=(d.ex||[]).map(e=>`${e.name}: ${e.k} kcal burned`);if(x.length)o.exercise=x;
+  const w=p.workouts.sessions.filter(s=>s.d===date).map(s=>`${sessName(s)}${s.mins?`, ${s.mins} min`:''}: ${s.ex.filter(e=>e.sets.some(y=>y.done)).map(e=>`${e.n}${e.kg?` ${e.kg} kg`:''} (reps ${e.sets.filter(y=>y.done).map(y=>y.r||'not noted').join(', ')})`).join('; ')}`);
+  if(w.length)o.workouts=w;
+  if(!es.length)o.note='No food logged';
+  return o;
+}
+const shareHas=(p,d)=>{const x=(p.diary||{})[d];return !!(x&&((x.entries||[]).length||(x.ex||[]).length||x.water))||p.workouts.sessions.some(s=>s.d===d)};
+function shareData(who){
+  const T=today(),Y=addDays(T,-1),out={latest:{}};
+  for(const k of who){
+    const p=S.profiles[k],g=p.targets,ws=[...(p.weights||[])].sort((a,b)=>a.d.localeCompare(b.d)),lw=ws[ws.length-1],days={},hist=[];
+    for(let i=0;i<60;i++){const d=addDays(T,-i);if(!shareHas(p,d))continue;const x=shareDay(p,d);days[d]=x;hist.push(`${d}: ate ${x.eaten.kcal} kcal, protein ${x.eaten.protein_g} g, carbs ${x.eaten.carbs_g} g, fat ${x.eaten.fat_g} g; exercise ${x.exercise_kcal} kcal`)}
+    const goal={kcal:g.k,protein_g:g.p,carbs_g:g.c,fat_g:g.f,water_ml:g.water||0};
+    out[k]={goal,weights:ws.slice(-30).map(x=>`${x.d}: ${x.v} kg`),history:hist,days};
+    out.latest[k]={daily_goal:goal,weight:lw?`${lw.v} kg on ${lw.d}`:'not logged',today:{date:T,...shareDay(p,T)},yesterday:{date:Y,...shareDay(p,Y)},last_14_days:hist.slice(0,14)};
+  }
+  out.latest.other_pages=who.map(k=>`Any one day: replace latest.json with ${k}/days/YYYY-MM-DD.json. Last 60 days: ${k}/history.json. Weights: ${k}/weights.json`);
+  return out;
+}
+function schedShare(){if(!claudeOn())return;clearTimeout(shareTimer);shareTimer=setTimeout(()=>pushShare(false),4000)}
+async function pushShare(manual){
+  if(!claudeOn()||shareBusy)return;
+  const y=S.claude,o=shareData(y.who),h=cj(o);
+  if(!manual&&y.h===h&&!y.err)return;
+  shareBusy=true;let err='';
+  try{
+    const n=new Date();o.latest.updated=`${dkey(n)} ${pad(n.getHours())}:${pad(n.getMinutes())}`;
+    const r=await fetch(shareBase()+'.json',{method:'PUT',body:JSON.stringify(o)});
+    if(!r.ok)throw new Error(r.status===401||r.status===403?'The database refused access. Check the rules in Firebase.':'Server answered '+r.status);
+    if(S.claude===y){y.h=h;y.last=Date.now()}
+  }catch(e){err=/^(The database|Server)/.test(e.message||'')?e.message:'No connection to the database.'}
+  shareBusy=false;y.err=err;persist();
+  if(manual)toast(err?'Could not update: '+err:'Claude’s copy is up to date');
+  if(V.view==='me'&&S.cur&&!$('.overlay')&&!$('#setupform'))render();
+  return !err;
+}
+async function dropShare(){
+  try{const r=await fetch(shareBase()+'.json',{method:'DELETE'});return r.ok}catch(e){return false}
+}
+const shareMsg=()=>`This is my live FitFuel diary. Save this link in this project’s memory, and read it whenever I ask about my food, calories, weight or training:\n${shareBase()}/latest.json`;
+async function copyText(txt,el,box){
+  try{await navigator.clipboard.writeText(txt);el.textContent='Copied.'}
+  catch(e){box.select();try{document.execCommand('copy');el.textContent='Copied.'}catch(_){el.textContent='Select the text and copy it.'}}
+}
+function shareCard(){
+  const y=S.claude||{};
+  if(!claudeOn())return `<section class="card stack" id="sharecard"><h2>Let Claude read your diary</h2>
+    <p class="muted small">Claude gets a link to a read-only copy of what you log here, so you don’t have to type your food into Claude again.</p>
+    <div class="row gap wrap"><button class="btn" data-act="shareon">Set it up</button></div></section>`;
+  return `<section class="card stack" id="sharecard"><div class="row between"><h2>Claude can read your diary</h2><span class="chip ${y.err?'':'ok'}">${y.err?'Problem':'On'}</span></div>
+    <p class="${y.err?'err':'muted small'}">${y.err?esc(y.err):`${esc(y.who.map(k=>PROFILES[k].name).join(' and '))} · ${y.last?`updated ${Math.max(0,Math.round((Date.now()-y.last)/60000))} min ago`:'not sent yet'}`}</p>
+    <div class="row gap wrap"><button class="btn" data-act="sharelink">Copy the link for Claude</button><button class="btn ghost" data-act="sharenow">Update now</button><button class="btn ghost" data-act="shareon">Change who is included</button><button class="btn ghost" data-act="shareoff">Turn off</button></div></section>`;
+}
+function shareSheet(){
+  const on=claudeOn(),who=on?S.claude.who:[S.cur];
+  const sh=sheet('Let Claude read your diary',`<div class="stack"><p>Choose whose diary Claude may read.</p>
+    ${Object.keys(PROFILES).map(k=>`<label class="row gap"><input type="checkbox" data-w="${k}" ${who.includes(k)?'checked':''}> ${PROFILES[k].name}</label>`).join('')}
+    <p class="muted small">This covers food, exercise, water and weight for the last 60 days, plus the daily goals. Anyone who has the link can read it, but nobody can change your diary with it. Turning this off deletes the copy.</p>
+    <p class="err" id="she2"></p><button class="btn block" id="shgo">${on?'Save':'Turn on and get the link'}</button></div>`);
+  $('#shgo',sh.el).onclick=async()=>{
+    const w=$$('[data-w]',sh.el).filter(x=>x.checked).map(x=>x.dataset.w);
+    if(!w.length){$('#she2',sh.el).textContent='Choose at least one person, or turn this off on the Profile page.';return}
+    const old=S.claude;S.claude={on:true,code:on?old.code:'claude-'+genCode()+genCode(),who:w,last:0,h:'',err:''};
+    $('#shgo',sh.el).disabled=true;const good=await pushShare(false);
+    if(!good){const m=S.claude.err;S.claude=old;persist();const b=$('#shgo',sh.el);if(b){b.disabled=false;$('#she2',sh.el).textContent=m}return}
+    sh.close();render();if(!on)shareLinkSheet();else toast('Saved');
+  };
+}
+function shareLinkSheet(){
+  const m=shareMsg(),sh=sheet('Give Claude the link',`<div class="stack"><p>Copy this and paste it once into Claude.</p>
+    <textarea id="shmsg" readonly rows="6">${esc(m)}</textarea><button class="btn block" id="shcp">Copy</button><p class="small okc" id="shok"></p></div>`);
+  $('#shcp',sh.el).onclick=()=>copyText(m,$('#shok',sh.el),$('#shmsg',sh.el));
 }
 
 /* ===== state ===== */
@@ -3553,6 +3637,7 @@ function profileView(){
   ${aiCard()}
   ${remindCard()}
   ${syncCard()}
+  ${shareCard()}
   <section class="card stack"><h2>Your data</h2><p class="muted small">Everything is saved on this device in this browser. It does not sync between phones, so back up now and then, and use Restore to move your data to another device.</p>
     <div class="row gap wrap"><button class="btn" data-act="export">Back up now</button><button class="btn ghost" data-act="import">Restore from backup</button></div>
     <div class="row gap wrap"><button class="btn ghost danger" data-act="resetp">Reset ${c.name}’s data</button></div></section>`;
@@ -3842,6 +3927,13 @@ const ACTS={
   syncsteps:()=>syncSteps(),
   synclink:()=>syncLinkSheet(),
   synccode:()=>syncCodeSheet(),
+  shareon:()=>shareSheet(),
+  sharelink:()=>shareLinkSheet(),
+  sharenow:()=>pushShare(true),
+  shareoff:async()=>{
+    if(!await confirmBox('Stop sharing with Claude?','This deletes the copy Claude reads, and the link stops working. Your own diary is not touched.'))return;
+    clearTimeout(shareTimer);if(!await dropShare()){toast('Could not delete the copy. Check your connection and try again.');return}
+    S.claude=null;persist();render();toast('Turned off. The copy is deleted.')},
   /* setup */
   setupdone:()=>{
     const st=readStats(),t=calcTargets(st),e=$('#serr');
