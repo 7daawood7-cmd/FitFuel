@@ -7,6 +7,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="FitFuel">
 <title>FitFuel · Calories, meal plan and training</title>
+<meta name="claude:search" content="FitFuel is a calorie counter, meal planner and home workout tracker with two profiles. You log food, water, weight and workouts, and the app sets daily calorie and macro goals that move with the workouts you log. It has a dark, card-based mobile app look, similar to MyFitnessPal.">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23d62828'/%3E%3Cpath d='M18 4 8 18h7l-2 10 11-15h-7z' fill='%23ffffff'/%3E%3C/svg%3E">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -1100,13 +1101,33 @@ function entryTot(e){
 const entryDesc=e=>e.unit==='g'?`${r1(e.amt)} g`:(e.amt===1?'1 serving':`${r1(e.amt)}× serving`);
 
 /* ===== targets ===== */
-const ACT={sedentary:['Mostly sitting',1.2],light:['Light (1–3 workouts a week)',1.375],moderate:['Moderate (3–5 workouts a week)',1.55],active:['Very active (6–7 workouts a week)',1.725]};
+const ACT={auto:['Automatic, from the workouts you log (recommended)',null],sedentary:['Mostly sitting',1.2],light:['Light (1–3 workouts a week)',1.375],moderate:['Moderate (3–5 workouts a week)',1.55],active:['Very active (6–7 workouts a week)',1.725]};
 const GOALS={tone:['Tone and firm up (lean, not bulky)',-200],slow:['Lose weight slowly',-275],lose:['Lose weight',-550],maintain:['Maintain weight',0],gain:['Build muscle slowly',250]};
-function calcTargets(st){
-  const w=num(st.weight),h=num(st.height),a=num(st.age);
+/* Automatic activity: count the days with a workout in the 7 days before `end` (today not included,
+   so the goal stays put for the day and moves each morning). A day counts if it has a programme
+   workout, or a walk, hike or other exercise of at least 20 minutes or 100 kcal.
+   The level slides along the standard Mifflin-St Jeor activity factors: 0 days 1.2 (mostly sitting),
+   2 days 1.375 (light), 4 days 1.55 (moderate), 6 or 7 days 1.725 (very active). */
+function weekActive(p,end){
+  p=p||P;end=end||today();
+  const start=addDays(end,-7),days=new Set();
+  for(const s of (p.workouts&&p.workouts.sessions)||[])if(s.d>=start&&s.d<end)days.add(s.d);
+  for(let i=1;i<=7;i++){
+    const d=addDays(end,-i),ex=((p.diary||{})[d]||{}).ex||[];
+    if(ex.some(e=>e.sid||num(e.min)>=20||(parseMinutes(e.name||'')||0)>=20||(e.k||0)>=100))days.add(d);
+  }
+  return days.size;
+}
+const autoFactor=n=>Math.min(1.725,1.2+.0875*Math.min(n,7));
+const actFactor=(st,p)=>st.activity==='auto'?autoFactor(weekActive(p)):(ACT[st.activity]||ACT.light)[1];
+const isAuto=p=>!!(p&&p.stats&&p.stats.activity==='auto');
+const latestWeight=p=>{const ws=[...((p&&p.weights)||[])].filter(x=>x.d<=today()&&num(x.v)>0).sort((a,b)=>a.d.localeCompare(b.d));return ws.length?num(ws[ws.length-1].v):0};
+function calcTargets(st,pr){
+  pr=pr||P;
+  const w=(st.activity==='auto'&&latestWeight(pr))||num(st.weight),h=num(st.height),a=num(st.age);
   if(!w||!h||!a)return null;
   const bmr=10*w+6.25*h-5*a+(st.sex==='m'?5:-161);
-  const tdee=bmr*ACT[st.activity][1];
+  const tdee=bmr*actFactor(st,pr);
   let k=tdee+GOALS[st.goal][1];
   k=Math.max(k,st.sex==='m'?1500:1400);
   k=Math.round(k/10)*10;
@@ -1115,6 +1136,23 @@ function calcTargets(st){
   const c=Math.max(0,Math.round((k-4*p-9*f)/4));
   return {k,p,c,f,water:2500,tdee:Math.round(tdee)};
 }
+/* keep each profile's goals in step with its workouts when Activity is Automatic */
+function autoTargets(){
+  if(syncOn()&&!(S.sync.last>=BOOT_T))return; // wait until this phone has the latest copy
+  let ch=false;
+  for(const k of Object.keys(S.profiles)){
+    const p=S.profiles[k];if(!p||!p.onboarded||!p.stats)continue;
+    if(!p.prefs)p.prefs={countEx:true};
+    if(!p.prefs.autoSet){p.prefs.autoSet=1;p.stats.activity='auto';ch=true}
+    if(!isAuto(p))continue;
+    const t=calcTargets(p.stats,p);if(!t)continue;
+    const o=p.targets||{};
+    if(o.k!==t.k||o.p!==t.p||o.c!==t.c||o.f!==t.f){p.targets={k:t.k,p:t.p,c:t.c,f:t.f,water:o.water||2500};ch=true}
+  }
+  if(ch)save();
+}
+/* with Automatic activity the workouts are already in the goal, so they are not added again each day */
+const exOn=()=>!!(P.prefs.countEx&&!isAuto(P));
 
 /* ===== profile seed ===== */
 const emptyPlan=()=>Array.from({length:7},()=>({breakfast:[],lunch:[],dinner:[],snacks:[]}));
@@ -1125,7 +1163,7 @@ function seedProfile(key){
   STARTER_MEALS.forEach((m,i)=>meals.push({id:'s'+i,name:m[0],slot:m[1],note:'',items:m[2].map(([fk,g])=>itemFrom(FOODS[fk],g))}));
   const pr={
     id:key,onboarded:d,
-    stats:{sex:d?'m':'f',age:'',height:'',weight:'',goalWeight:'',activity:'light',goal:d?'lose':'tone'},
+    stats:{sex:d?'m':'f',age:'',height:'',weight:'',goalWeight:'',activity:'auto',goal:d?'lose':'tone'},
     targets:d?{k:2100,p:150,c:210,f:70,water:2500}:{k:1800,p:110,c:190,f:60,water:2500},
     foods:[],meals,plan:emptyPlan(),diary:{},weights:[],
     workouts:{program:d?'db':'tone',sessions:[]},
@@ -2678,7 +2716,8 @@ function shareData(who){
   for(const k of who){
     const p=S.profiles[k],g=p.targets,ws=[...(p.weights||[])].sort((a,b)=>a.d.localeCompare(b.d)),lw=ws[ws.length-1],days={},hist=[];
     for(let i=0;i<60;i++){const d=addDays(T,-i);if(!shareHas(p,d))continue;const x=shareDay(p,d);days[d]=x;hist.push(`${d}: ate ${x.eaten.kcal} kcal, protein ${x.eaten.protein_g} g, carbs ${x.eaten.carbs_g} g, fat ${x.eaten.fat_g} g; exercise ${x.exercise_kcal} kcal`)}
-    const goal={kcal:g.k,protein_g:g.p,carbs_g:g.c,fat_g:g.f,water_ml:g.water||0};
+    const goal={kcal:g.k,protein_g:g.p,carbs_g:g.c,fat_g:g.f,water_ml:g.water||0},ct=isAuto(p)?calcTargets(p.stats,p):null;
+    if(ct){goal.basis='automatic';goal.workout_days_last_7=weekActive(p);goal.maintenance_kcal=Math.round(ct.tdee/10)*10}else goal.basis='fixed';
     out[k]={goal,weights:ws.slice(-30).map(x=>`${x.d}: ${x.v} kg`),history:hist,days};
     out.latest[k]={daily_goal:goal,weight:lw?`${lw.v} kg on ${lw.d}`:'not logged',today:{date:T,...shareDay(p,T)},yesterday:{date:Y,...shareDay(p,Y)},last_14_days:hist.slice(0,14)};
   }
@@ -2770,6 +2809,7 @@ function render(){
   if(!P.favs)P.favs=[];
   ensureCommonMeals(P);
   maybeMigrate();
+  autoTargets();
   if(!P.onboarded){app.innerHTML=`<div class="content" style="padding-top:28px">${setupView()}</div>`;updateSetupPreview();return}
   const fn={home:homeView,diary:diaryView,plan:planView,fit:fitView,prog:progView,me:profileView}[V.view]||homeView;
   app.innerHTML=shell(fn());
@@ -2959,7 +2999,7 @@ function dayCards(date){
     <div class="row between wrap gap">${!r.done&&n>3?'<button class="btn ghost sm" data-act="ideamore">Other ideas</button>':'<span></span>'}<label class="row gap small"><input type="checkbox" id="savo" ${savoury()?'checked':''}> Savoury ideas only</label></div></section>`;
   return out;
 }
-const remaining=date=>P.targets.k-dayTot(date).k+(P.prefs.countEx?exTot(date):0);
+const remaining=date=>P.targets.k-dayTot(date).k+(exOn()?exTot(date):0);
 function suggestSlot(){const h=new Date().getHours()+new Date().getMinutes()/60;return h<10.5?'breakfast':h<15?'lunch':h<20?'dinner':'snacks'}
 function diaryCtx(date,slot){
   return {slot,title:'Add to '+SLOTN[slot],meals:true,photo:true,onItems:(items)=>items.forEach(it=>addEntry(date,slot,entryFromItem(it))),addLabel:'Add to '+SLOTN[slot].toLowerCase(),
@@ -3022,10 +3062,10 @@ function homeView(){
   ${nd.length?`<section class="card row between wrap gap" role="status" style="border-color:var(--accent)"><span><b>${nd.map(x=>SLOTN[x].toLowerCase()).join(' and ')}</b> not logged yet today.</span><span class="row gap">${nd.map(x=>`<button class="btn sm" data-act="nudgeadd" data-s="${x}">Add ${SLOTN[x].toLowerCase()}</button>`).join('')}</span></section>`:''}
   ${!syncOn()&&S.syncHint!==false?`<section class="card row between wrap gap"><span><b>Use FitFuel on more than one phone?</b><br><span class="muted small">Turn on sync so your plan and diary match everywhere.</span></span><span class="row gap"><button class="btn sm" data-act="gosync">Set up sync</button><button class="btn ghost sm" data-act="synchide">Not now</button></span></section>`:''}
   <section class="card hero"><div><p class="eyebrow">${fmtLong(date)}</p><h1>${hi}, ${PROFILES[S.cur].name}</h1>
-    <p class="muted">${t.k?`${nf(t.k)} eaten of ${nf(T.k)} kcal${ex&&P.prefs.countEx?` · ${nf(ex)} burned`:''}`:`Your goal today is ${nf(T.k)} kcal`}</p>
+    <p class="muted">${t.k?`${nf(t.k)} eaten of ${nf(T.k)} kcal${ex&&exOn()?` · ${nf(ex)} burned`:''}`:`Your goal today is ${nf(T.k)} kcal`}</p>
     <div class="row gap wrap" style="margin-top:10px">${st?`<span class="chip">${ic('flame')} ${st}-day streak</span>`:'<span class="chip">Log a meal to start a streak</span>'}</div>
     <div class="row gap wrap" style="margin-top:14px"><button class="btn" data-act="homeadd">${ic('plus')} Log food</button><button class="btn ghost" data-act="nav" data-v="diary">Open diary</button></div></div>
-    ${ringHTML(t.k,T.k+(P.prefs.countEx?ex:0),rem)}</section>
+    ${ringHTML(t.k,T.k+(exOn()?ex:0),rem)}</section>
   <section class="card stack"><div class="row between"><h2>Today’s macros</h2><span class="muted small">Goal: P ${T.p} · C ${T.c} · F ${T.f}</span></div>${barsHTML(t,date)}</section>
   <section class="card stack"><div class="row between"><h2>Today’s plan</h2>${planItems.length?`<button class="btn ghost sm" data-act="plogday" data-d="${dow(date)}" data-date="${date}">Log all</button>`:''}</div>
     ${planItems.length?planItems.map(({it,s,m})=>{const x=scaleT(mealTot(m),it.mult);const done=planLogged(it,date);
@@ -3047,9 +3087,9 @@ function diaryView(){
   return `
   <div class="view-head"><div><p class="eyebrow">Food diary</p><h1>${isToday?'Today':fmtD(date)}</h1></div>
     <div class="row gap"><button class="icon-btn" data-act="dprev" aria-label="Previous day">${ic('left')}</button><button class="btn ghost sm" data-act="dtoday" ${isToday?'disabled':''}>Today</button><button class="icon-btn" data-act="dnext" aria-label="Next day" ${isToday?'disabled':''}>${ic('right')}</button></div></div>
-  <section class="card stack"><div class="eq" style="--n:${P.prefs.countEx?7:5}">
+  <section class="card stack"><div class="eq" style="--n:${exOn()?7:5}">
     <div><b class="num">${nf(T.k)}</b><span>Goal</span></div><i>−</i><div><b class="num">${nf(t.k)}</b><span>Food</span></div>
-    ${P.prefs.countEx?`<i>+</i><div><b class="num">${nf(ex)}</b><span>Exercise</span></div>`:''}<i>=</i><div class="rem ${rem<0?'over':''}"><b class="num">${nf(Math.abs(rem))}</b><span>${rem<0?'Over':'Remaining'}</span></div></div>
+    ${exOn()?`<i>+</i><div><b class="num">${nf(ex)}</b><span>Exercise</span></div>`:''}<i>=</i><div class="rem ${rem<0?'over':''}"><b class="num">${nf(Math.abs(rem))}</b><span>${rem<0?'Over':'Remaining'}</span></div></div>
     ${barsHTML(t,date)}<p class="muted small" style="margin:0">Tap protein, carbs or fat to see which foods it came from.</p>${cards?`<button class="btn ghost sm" data-act="gosum">${isToday?'See today’s summary and what to eat next':'See how the day went'}</button>`:''}</section>
   ${SLOTS.map(s=>{
     const es=d.entries.filter(e=>e.slot===s&&!e.drink),tt=sumT(es.map(entryTot));
@@ -3620,6 +3660,13 @@ function updateSetupPreview(){
   const t=calcTargets(readStats());
   el.innerHTML=t?`<div class="card" style="box-shadow:none"><div class="eyebrow">Your daily goals</div><div class="bigkcal num">${nf(t.k)} <span class="muted small">kcal</span></div><div class="macros3" style="margin-top:8px"><div><b>${t.p}</b><span>Protein g</span></div><div><b>${t.c}</b><span>Carbs g</span></div><div><b>${t.f}</b><span>Fat g</span></div></div></div>`:'<p class="muted small">Enter your age, height and weight to see your goals.</p>';
 }
+function autoNote(){
+  if(!isAuto(P))return '';
+  const t=calcTargets(P.stats,P),n=weekActive(P);
+  if(!t)return '<p class="note">Your goal can move with your workouts. Add your age, height and weight under About you to turn this on.</p>';
+  const g=GOALS[P.stats.goal]||GOALS.maintain,lw=latestWeight(P);
+  return `<p class="note">Updated each morning from your workouts: <b>${n} workout day${n===1?'':'s'}</b> in the last 7 days puts your maintenance at about <b>${nf(Math.round(t.tdee/10)*10)} kcal</b>. ${g[1]?`Your goal is ${nf(Math.abs(g[1]))} kcal ${g[1]<0?'below':'above'} that, to ${g[0].replace(/\s*\(.*\)/,'').toLowerCase()}.`:'Your goal matches it.'} Based on ${lw?`your latest weigh-in of ${lw} kg`:`${num(P.stats.weight)} kg`}.</p>`;
+}
 function profileView(){
   const T=P.targets,c=PROFILES[S.cur];
   const kcalCheck=Math.abs(T.p*4+T.c*4+T.f*9-T.k)/T.k>.06;
@@ -3627,13 +3674,14 @@ function profileView(){
   <section class="card stack"><h2>Daily goals</h2>
     <div class="grid2"><label class="field">Calories<input type="number" id="tg_k" inputmode="numeric" value="${T.k}"></label><label class="field">Water (ml)<input type="number" id="tg_w" inputmode="numeric" value="${T.water}"></label></div>
     <div class="grid3"><label class="field">Protein g<input type="number" id="tg_p" inputmode="numeric" value="${T.p}"></label><label class="field">Carbs g<input type="number" id="tg_c" inputmode="numeric" value="${T.c}"></label><label class="field">Fat g<input type="number" id="tg_f" inputmode="numeric" value="${T.f}"></label></div>
+    ${autoNote()}
     ${kcalCheck?`<p class="small muted">Your macros add up to about ${nf(T.p*4+T.c*4+T.f*9)} kcal, which differs from your calorie goal.</p>`:''}
     <div class="row gap wrap"><button class="btn" data-act="savetargets">Save goals</button></div></section>
   <section class="card stack"><h2>About you</h2><p class="muted small">Used to work out suggested goals. Press Recalculate to replace your goals with a fresh estimate.</p>${statsForm(P.stats)}<p class="err" id="serr"></p>
     <div class="row gap wrap"><button class="btn ghost" data-act="savestats">Save details</button><button class="btn" data-act="recalc">Recalculate goals</button></div></section>
   <section class="card stack"><h2>Preferences</h2>
     <div><div class="eyebrow">Appearance</div>${segHTML('theme',S.theme,[['dark','Dark'],['light','Light'],['auto','Match device']])}</div>
-    <div><div class="eyebrow">Exercise calories</div>${segHTML('countex',P.prefs.countEx?'1':'0',[['1','Add to my daily goal'],['0','Keep my goal fixed']])}</div></section>
+    <div><div class="eyebrow">Exercise calories</div>${isAuto(P)?'<p class="small muted">Your goal is set from your workouts each week, so workout calories are already in it and are not added again each day. Choose a fixed Activity level under About you to add them day by day instead.</p>':segHTML('countex',P.prefs.countEx?'1':'0',[['1','Add to my daily goal'],['0','Keep my goal fixed']])}</div></section>
   ${aiCard()}
   ${remindCard()}
   ${syncCard()}
@@ -3881,7 +3929,9 @@ const ACTS={
   savetargets:()=>{
     const k=num($('#tg_k').value),p=num($('#tg_p').value),c=num($('#tg_c').value),f=num($('#tg_f').value),w=num($('#tg_w').value);
     if(k<800||k>6000||p<0||c<0||f<0||w<500){toast('Check your numbers');return}
-    P.targets={k:r0(k),p:r0(p),c:r0(c),f:r0(f),water:r0(w)};save();toast('Goals saved');render();
+    const wasAuto=isAuto(P);
+    if(wasAuto){const n=weekActive(P);P.stats={...P.stats,activity:n>=6?'active':n>=3?'moderate':n>=1?'light':'sedentary'}}
+    P.targets={k:r0(k),p:r0(p),c:r0(c),f:r0(f),water:r0(w)};save();toast(wasAuto?'Goals saved. Automatic updates are off until you choose Automatic under Activity again.':'Goals saved');render();
   },
   savestats:()=>{P.stats=readStats();save();toast('Details saved');render()},
   recalc:()=>{
